@@ -165,3 +165,12 @@ tr.fork-after td { box-shadow: inset 3px 0 0 var(--fork); }
 
 .foot { color: var(--muted); font-size: .82em; padding-bottom: 30px; border-top: 1px solid var(--line); padding-top: 16px; }
 .meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* reconciliation */
+.recon-actions { display: flex; align-items: flex-end; gap: 16px; flex-wrap: wrap; margin: 12px 0 16px; }
+.upload-form { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.upload-label { display: flex; flex-direction: column; gap: 6px; font-size: .88em; color: var(--muted); }
+.upload-label input { font-size: .9em; }
+.recon-summary { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0 16px; }
+#reconcile h3 { margin: 20px 0 10px; font-size: 1em; }
+#reconcile .notice { margin: 10px 0; }

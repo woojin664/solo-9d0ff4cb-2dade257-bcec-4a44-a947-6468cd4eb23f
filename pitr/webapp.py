@@ -12,6 +12,7 @@ GET  /healthz              readiness probe used by Docker Compose
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ from flask import (
     url_for,
 )
 
-from . import core
+from . import core, reconcile
 from .core import (
     AllChainsFailed,
     ManifestError,
@@ -36,6 +37,11 @@ from .core import (
     PlanningError,
     format_lsn,
     parse_lsn,
+)
+from .reconcile import (
+    InventoryError,
+    ReconciliationStore,
+    replay_intervals_from_plan,
 )
 from .store import Catalog, NotFound, PackageStore, build_package, sha256_file
 
@@ -62,7 +68,9 @@ def create_app() -> Flask:
         )
 
     store = PackageStore(app.config["PACKAGES_DIR"], app.config["PACKAGE_TTL"])
+    reconciliation = ReconciliationStore(app.config["PACKAGES_DIR"])
     app.extensions["pitr_store"] = store
+    app.extensions["pitr_reconcile"] = reconciliation
     app.extensions["pitr_catalog"] = None
 
     @app.template_filter("lsn")
@@ -306,11 +314,126 @@ def create_app() -> Flask:
             current_digest = sha256_file(path) if path.is_file() else None
         except OSError:
             current_digest = None
+        try:
+            orders_available = catalog().orders_available
+        except (ManifestError, OSError):
+            orders_available = False
+        reconciliation_view = _reconciliation_view(package_id, meta)
         return render_template(
             "package.html", info=info, steps=steps,
             warnings=meta.get("plan", {}).get("warnings", []),
             package_ok=(current_digest == info.sha256),
+            reconciliation=reconciliation_view,
+            orders_available=orders_available,
         )
+
+    def _reconciliation_view(package_id: str, meta: dict) -> dict | None:
+        """Load (and lazily register) the reconciliation state for a package."""
+        try:
+            cat = catalog()
+        except (ManifestError, OSError):
+            return None
+        if not cat.orders_available:
+            return None
+        plan = meta.get("plan", {})
+        target_lsn = parse_lsn(meta["target_lsn"])
+        consistency = parse_lsn(plan["backup"]["consistency_lsn"])
+        try:
+            state = reconciliation.ensure_registered(
+                package_id=package_id,
+                target_timeline=meta["target_timeline"],
+                target_lsn=target_lsn,
+                backup_id=meta["backup_id"],
+                consistency_lsn=consistency,
+                orders=cat.orders,
+            )
+            intervals = replay_intervals_from_plan(plan)
+            return ReconciliationStore.build_view(state, intervals)
+        except (ManifestError, KeyError) as exc:
+            app.logger.warning("reconciliation load failed for %s: %s",
+                               package_id, exc)
+            return None
+
+    @app.get("/packages/<package_id>/reconcile/template")
+    def reconcile_template(package_id: str):
+        try:
+            _info, _path, meta = store.get(package_id)
+        except NotFound as exc:
+            abort(404, str(exc))
+        try:
+            payload = reconcile.inventory_template(
+                package_id, meta["target_timeline"], parse_lsn(meta["target_lsn"])
+            )
+        except (KeyError, ManifestError) as exc:
+            abort(404, f"包元数据不完整：{exc}")
+        return app.response_class(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            mimetype="application/json",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="inventory-{package_id}.json"'
+                )
+            },
+        )
+
+    @app.post("/packages/<package_id>/reconcile/inventories")
+    def reconcile_upload(package_id: str):
+        try:
+            _info, _path, meta = store.get(package_id)
+        except NotFound as exc:
+            abort(404, str(exc))
+        upload = request.files.get("inventory")
+        if upload is None or not upload.filename:
+            flash("请选择新库清点 JSON 文件后再上传", "err")
+            return redirect(url_for("package_detail", package_id=package_id))
+        try:
+            raw_text = upload.read()
+            if len(raw_text) > app.config["MAX_CONTENT_LENGTH"]:
+                raise InventoryError("清点文件超过 1 MiB 上限")
+            raw = json.loads(raw_text.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            flash(f"清点文件不是合法 JSON：{exc}（已保留原结果）", "err")
+            return redirect(url_for("package_detail", package_id=package_id))
+        except InventoryError as exc:
+            flash(f"{exc}（已保留原结果）", "err")
+            return redirect(url_for("package_detail", package_id=package_id))
+        # Lazily register the package's order scope so an upload works even
+        # when the detail page has never been opened.
+        try:
+            cat = catalog()
+            if not cat.orders_available:
+                flash("数据目录缺少旧主订单清单 orders.json，无法接收清点", "err")
+                return redirect(
+                    url_for("package_detail", package_id=package_id))
+            plan = meta.get("plan", {})
+            reconciliation.ensure_registered(
+                package_id=package_id,
+                target_timeline=meta["target_timeline"],
+                target_lsn=parse_lsn(meta["target_lsn"]),
+                backup_id=meta["backup_id"],
+                consistency_lsn=parse_lsn(plan["backup"]["consistency_lsn"]),
+                orders=cat.orders,
+            )
+        except (ManifestError, KeyError) as exc:
+            flash(f"核对登记失败：{exc}（已保留原结果）", "err")
+            return redirect(url_for("package_detail", package_id=package_id))
+        try:
+            summary = reconciliation.accept_inventory(package_id, raw)
+        except InventoryError as exc:
+            # Endpoint / package mismatch: keep every previous result.
+            flash(f"清点被拒绝：{exc}；原结果保持不变。", "err")
+            return redirect(url_for("package_detail", package_id=package_id))
+        except ManifestError as exc:
+            flash(f"核对状态读取失败：{exc}", "err")
+            return redirect(url_for("package_detail", package_id=package_id))
+        newly = summary["newly_confirmed"]
+        ignored = summary["ignored_unknown"]
+        msg = (f"清点已接收：本份 {summary['found_total']} 条，"
+               f"新确认 {newly} 条，此前已确认 {summary['already_confirmed']} 条。")
+        if ignored:
+            msg += f" 另有 {len(ignored)} 条不在本包登记范围内，已忽略。"
+        flash(msg, "ok")
+        return redirect(url_for("package_detail", package_id=package_id))
 
     @app.get("/packages/<package_id>/download")
     def package_download(package_id: str):

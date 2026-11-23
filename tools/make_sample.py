@@ -161,6 +161,43 @@ WAL_CATALOGUE = [
 ]
 
 
+# Old-primary confirmed-order journal used by the post-switchover
+# reconciliation flow.  LSNs are chosen so a timeline-3 target package at
+# 0/600000 (base base_20251122_0100, consistency 0/3C0000) exercises every
+# branch: pre-consistency exclusion, deleted-order exclusion, intra-segment
+# fork anomaly, target-boundary re-entry and out-of-span re-entry.
+#
+# tuple: (order_id, timeline, commit_lsn, deleted, delete_lsn|None)
+ORDERS = [
+    ("ORD-1001", TLI1, 0x180000, False, None),   # == consistency point of an older base
+    ("ORD-1002", TLI2, 0x3C0000, False, None),   # == 0/3C0000 consistency point: excluded
+    ("ORD-2001", TLI2, 0x400000, False, None),   # seg 4, inside replayed span -> anomaly if missing
+    ("ORD-2002", TLI2, 0x520000, False, None),   # seg 5 before fork 0/580000 -> anomaly if missing
+    ("ORD-2003", TLI2, 0x590000, False, None),   # on abandoned parent branch after fork -> re-entry
+    ("ORD-3001", TLI3, 0x5A0000, False, None),   # seg 5 after fork -> anomaly if missing
+    ("ORD-3002", TLI3, 0x5FFFFF, False, None),   # last replayed byte -> anomaly if missing
+    ("ORD-3003", TLI3, 0x600000, False, None),   # == target LSN, not replayed -> re-entry
+    ("ORD-3004", TLI3, 0x680000, False, None),   # beyond target -> re-entry
+    ("ORD-4001", TLI2, 0x440000, True, 0x470000),  # deleted: never registered
+]
+
+
+def order_journal() -> list[dict]:
+    rows = []
+    for oid, tli, commit, deleted, delete_lsn in ORDERS:
+        row = {
+            "order_id": oid,
+            "commit_timeline": tli,
+            "commit_lsn": lsn(commit),
+            "deleted": deleted,
+        }
+        if delete_lsn is not None:
+            row["delete_lsn"] = lsn(delete_lsn)
+        rows.append(row)
+    return rows
+
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data", help="output data directory")
@@ -173,7 +210,8 @@ def main() -> int:
         target = root / sub
         if target.exists():
             shutil.rmtree(target)
-    for name in ("timelines.json", "backups.json", "wal_manifest.json"):
+    for name in ("timelines.json", "backups.json", "wal_manifest.json",
+                 "orders.json"):
         p = root / name
         if p.exists():
             p.unlink()
@@ -266,6 +304,13 @@ def main() -> int:
         "dataset": "pitr-sample",
         "segment_size": SEGMENT_SIZE,
         "segments": segments,
+    })
+
+    # ---- old-primary confirmed-order journal ----------------------------
+    dump_json(root / "orders.json", {
+        "dataset": "pitr-sample",
+        "notes": "旧主已确认订单清单（含删除标记），用于切主后订单核对",
+        "orders": order_journal(),
     })
 
     total = sum(p.stat().st_size for p in root.rglob("*") if p.is_file())

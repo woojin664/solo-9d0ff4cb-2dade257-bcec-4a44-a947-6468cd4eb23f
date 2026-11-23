@@ -2,14 +2,18 @@
 # -*- coding: utf-8 -*-
 """End-to-end self-test against the sample archive.
 
-Exercises the three acceptance scenarios on the real data directory and prints
+Exercises the acceptance scenarios on the real data directory and prints
 a pass/fail summary:
 
 1. intra-segment fork (both timeline files required),
 2. corrupt file replaced by a duplicate copy,
 3. corrupt file with no copy -> backup reselection,
 4. genuine archive gap -> explicit breakpoint,
-5. full package build + archive-level SHA-256 check.
+5. full package build + archive-level SHA-256 check,
+6. download-time tamper detection,
+7. post-switchover order reconciliation: registration scope, inventory
+   rejection on endpoint mismatch, out-of-order arrival, monotonic
+   confirmed set and anomaly/re-entry classification.
 
 Run:  python3 tools/selftest.py --data data --work var/selftest
 """
@@ -29,6 +33,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from pitr.core import AllChainsFailed, format_lsn, parse_lsn  # noqa: E402
+from pitr.reconcile import (  # noqa: E402
+    ANOMALY,
+    REENTRY,
+    ReconciliationStore,
+    parse_inventory,
+    replay_intervals_from_plan,
+)
 from pitr.store import Catalog, build_package, sha256_file  # noqa: E402
 
 PASS, FAIL = "PASS", "FAIL"
@@ -169,6 +180,103 @@ def main() -> int:
     tampered_detected = sha256_file(path) != got.sha256
     path.write_bytes(original)
     rep.check("下载前复核：篡改后的包会被识别", tampered_detected)
+
+    # -- 7. post-switchover order reconciliation --------------------------
+    rep.check(
+        "订单核对：样例已带旧主订单清单 orders.json",
+        cat.orders_available and len(cat.orders) >= 10,
+        f"{len(cat.orders)} 条",
+    )
+    recon = ReconciliationStore(packages)
+    state = recon.ensure_registered(
+        package_id=info.package_id,
+        target_timeline=p.target_timeline,
+        target_lsn=p.target_lsn,
+        backup_id=p.backup.backup_id,
+        consistency_lsn=p.backup.consistent_lsn,
+        orders=cat.orders,
+    )
+    registered_ids = {o["order_id"] for o in state["registered_orders"]}
+    rep.check(
+        "订单核对：仅登记一致位点后新增且未删除的订单（7 笔）",
+        registered_ids == {
+            "ORD-2001", "ORD-2002", "ORD-2003", "ORD-3001",
+            "ORD-3002", "ORD-3003", "ORD-3004",
+        },
+        f"{len(registered_ids)} 笔",
+    )
+    # Registration is a one-shot snapshot: a second call with other inputs
+    # must not rewrite the stored scope.
+    again = recon.ensure_registered(
+        package_id=info.package_id, target_timeline=p.target_timeline,
+        target_lsn=p.target_lsn, backup_id="other",
+        consistency_lsn=0, orders=[],
+    )
+    rep.check("订单核对：登记为一次性快照，不被后续调用覆盖",
+              again["registered_orders"] == state["registered_orders"])
+
+    endpoint = {"timeline": p.target_timeline,
+                "lsn": format_lsn(p.target_lsn)}
+    # Endpoint / package mismatch must be rejected and leave state untouched.
+    try:
+        parse_inventory(
+            {"package_id": "0" * 32, "replay_endpoint": endpoint,
+             "found_orders": []},
+            info.package_id, p.target_timeline, p.target_lsn,
+        )
+        reject_ok = False
+    except Exception:
+        reject_ok = True
+    rep.check("订单核对：包号不一致的清点被拒绝", reject_ok)
+
+    intervals = replay_intervals_from_plan(
+        {"steps": [
+            {"kind": "wal", "timeline": s.timeline,
+             "start_lsn": format_lsn(s.start_lsn),
+             "end_lsn": format_lsn(s.end_lsn)}
+            for s in p.wal_steps
+        ]}
+    )
+    # Out-of-order arrival: a small late inventory first, then the big one.
+    recon.accept_inventory(info.package_id, {
+        "package_id": info.package_id, "replay_endpoint": endpoint,
+        "found_orders": ["ORD-3001"],
+    })
+    recon.accept_inventory(info.package_id, {
+        "package_id": info.package_id, "replay_endpoint": endpoint,
+        "found_orders": ["ORD-2001", "ORD-2002", "ORD-3001", "ORD-9999"],
+    })
+    view = ReconciliationStore.build_view(recon.load(info.package_id),
+                                          intervals)
+    missing = {m["order_id"]: m["classification"] for m in view["missing"]}
+    rep.check(
+        "订单核对：清点乱序后按并集确认，缺单分类正确",
+        set(view["confirmed"]) == {"ORD-2001", "ORD-2002", "ORD-3001"}
+        and missing == {
+            "ORD-3002": ANOMALY,
+            "ORD-2003": REENTRY,
+            "ORD-3004": REENTRY,
+            "ORD-3003": REENTRY,
+        },
+        f"anomaly={view['anomaly_count']} reentry={view['reentry_count']}",
+    )
+    # Monotonicity: an empty (late) full count cannot un-confirm anything.
+    recon.accept_inventory(info.package_id, {
+        "package_id": info.package_id, "replay_endpoint": endpoint,
+        "found_orders": [],
+    })
+    final_view = ReconciliationStore.build_view(recon.load(info.package_id),
+                                                intervals)
+    rep.check(
+        "订单核对：迟到空清点不会把已确认订单列回缺单",
+        set(final_view["confirmed"]) == {"ORD-2001", "ORD-2002", "ORD-3001"}
+        and len(final_view["missing"]) == 4,
+    )
+    rep.check(
+        "订单核对：目标 LSN 本身不算已重放（ORD-3003 列待补录）",
+        missing.get("ORD-3003") == REENTRY
+        and missing.get("ORD-3002") == ANOMALY,
+    )
 
     print(f"\nwork dir: {work}")
     return rep.summary()

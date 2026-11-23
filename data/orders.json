@@ -1,0 +1,67 @@
+{
+  "dataset": "pitr-sample",
+  "notes": "旧主已确认订单清单（含删除标记），用于切主后订单核对",
+  "orders": [
+    {
+      "order_id": "ORD-1001",
+      "commit_timeline": "00000001",
+      "commit_lsn": "0/180000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-1002",
+      "commit_timeline": "00000002",
+      "commit_lsn": "0/3C0000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-2001",
+      "commit_timeline": "00000002",
+      "commit_lsn": "0/400000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-2002",
+      "commit_timeline": "00000002",
+      "commit_lsn": "0/520000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-2003",
+      "commit_timeline": "00000002",
+      "commit_lsn": "0/590000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-3001",
+      "commit_timeline": "00000003",
+      "commit_lsn": "0/5A0000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-3002",
+      "commit_timeline": "00000003",
+      "commit_lsn": "0/5FFFFF",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-3003",
+      "commit_timeline": "00000003",
+      "commit_lsn": "0/600000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-3004",
+      "commit_timeline": "00000003",
+      "commit_lsn": "0/680000",
+      "deleted": false
+    },
+    {
+      "order_id": "ORD-4001",
+      "commit_timeline": "00000002",
+      "commit_lsn": "0/440000",
+      "deleted": true,
+      "delete_lsn": "0/470000"
+    }
+  ]
+}

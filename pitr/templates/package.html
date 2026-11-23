@@ -73,4 +73,109 @@
   </ul>
 </section>
 {% endif %}
+
+{% if reconciliation %}
+<section class="card" id="reconcile">
+  <h2>切主订单核对</h2>
+  <p class="lede small">
+    登记范围：旧主已确认、<strong>全备一致位点（<span class="mono">{{ reconciliation.state.consistency_lsn }}</span>）之后新增且从未删除</strong>的订单，
+    共 {{ reconciliation.registered | length }} 笔。上传新库全量清点（JSON），包号与重放终点（时间线 + LSN）全部一致才接收；
+    提交落在包内对应时间线重放区间的缺单报<strong>恢复异常</strong>，其余列为<strong>待补录</strong>（目标 LSN 本身不算已重放）。
+    一旦确认新库存在该订单即从缺单清单撤下，迟到的旧清点不会再把它列回去。
+  </p>
+
+  <div class="recon-actions">
+    <form method="post" enctype="multipart/form-data"
+          action="{{ url_for('reconcile_upload', package_id=info.package_id) }}"
+          class="upload-form">
+      <label class="upload-label">新库全量清点 JSON
+        <input type="file" name="inventory" accept="application/json,.json" required>
+      </label>
+      <button type="submit" class="primary">接收清点</button>
+    </form>
+    <a class="button" href="{{ url_for('reconcile_template', package_id=info.package_id) }}">下载清点模板</a>
+  </div>
+
+  {% if not reconciliation.has_inventory %}
+  <p class="notice warn">尚未收到有效清点；收到首份有效清点后在此列出缺单。</p>
+  {% else %}
+  <div class="recon-summary">
+    <span class="badge ok">已接收清点 {{ reconciliation.inventory_count }} 份</span>
+    <span class="badge ok">已确认存在 {{ reconciliation.confirmed | length }} 笔</span>
+    <span class="badge bad">恢复异常 {{ reconciliation.anomaly_count }} 笔</span>
+    <span class="badge warn">待补录 {{ reconciliation.reentry_count }} 笔</span>
+  </div>
+
+  <h3>缺单清单（{{ reconciliation.missing | length }} 笔）</h3>
+  {% if reconciliation.missing %}
+  <table class="compact">
+    <thead><tr><th>订单号</th><th>提交时间线</th><th>提交起始 LSN</th><th>核对结论</th></tr></thead>
+    <tbody>
+    {% for m in reconciliation.missing %}
+      <tr>
+        <td><code>{{ m.order_id }}</code></td>
+        <td><code>{{ m.commit_timeline }}</code></td>
+        <td class="mono">{{ m.commit_lsn }}</td>
+        <td>
+          {% if m.classification == 'recovery_anomaly' %}
+            <span class="badge bad">{{ m.classification_label }}</span>
+          {% else %}
+            <span class="badge warn">{{ m.classification_label }}</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="notice">登记订单已全部在新库确认，无缺单。</p>
+  {% endif %}
+  {% endif %}
+
+  <h3>本包登记订单（{{ reconciliation.registered | length }} 笔）</h3>
+  <table class="compact">
+    <thead><tr><th>订单号</th><th>提交时间线</th><th>提交起始 LSN</th><th>新库状态</th></tr></thead>
+    <tbody>
+    {% for r in reconciliation.registered %}
+      <tr>
+        <td><code>{{ r.order_id }}</code></td>
+        <td><code>{{ r.commit_timeline }}</code></td>
+        <td class="mono">{{ r.commit_lsn }}</td>
+        <td>
+          {% if r.confirmed %}
+            <span class="badge ok">已确认存在</span>
+          {% else %}
+            <span class="badge">未确认</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+
+  {% if reconciliation.state.inventories %}
+  <h3>清点接收记录（{{ reconciliation.state.inventories | length }} 份）</h3>
+  <table class="compact">
+    <thead><tr><th>#</th><th>接收时间</th><th>所用包号</th><th>重放终点</th><th>清点条数</th><th>范围外忽略</th></tr></thead>
+    <tbody>
+    {% for inv in reconciliation.state.inventories %}
+      <tr>
+        <td>{{ loop.index }}</td>
+        <td class="small">{{ inv.received_at | int | datetime }}</td>
+        <td><code>{{ info.package_id }}</code></td>
+        <td class="mono">{{ inv.endpoint_timeline }} · {{ inv.endpoint_lsn }}</td>
+        <td>{{ inv.found_order_ids | length }}</td>
+        <td>{{ inv.ignored_unknown | length }}{% if inv.ignored_unknown %} <span class="muted small">（{{ inv.ignored_unknown | join(', ') }}）</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% elif orders_available is sameas false %}
+<section class="card" id="reconcile">
+  <h2>切主订单核对</h2>
+  <p class="muted">当前数据目录未提供旧主订单清单 <code>orders.json</code>，核对功能不可用。</p>
+</section>
+{% endif %}
 {% endblock %}

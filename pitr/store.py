@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import core
+from . import reconcile
 from .core import (
     AllChainsFailed,
     BaseBackup,
@@ -43,6 +44,7 @@ from .core import (
     segno_start,
     validate_target,
 )
+from .reconcile import ReconciliationOrder
 
 PACKAGE_META_SUFFIX = ".json"
 DEFAULT_PACKAGE_TTL = 24 * 3600
@@ -78,6 +80,8 @@ class Catalog:
         self.backups: List[BaseBackup] = []
         self.wal: List[WalSegment] = []
         self.wal_index: Dict[str, WalSegment] = {}
+        self.orders: List[ReconciliationOrder] = []
+        self.orders_available: bool = False
         self.loaded_at: float = 0.0
         self.errors: List[str] = []
 
@@ -111,6 +115,19 @@ class Catalog:
             )
         self.wal = core.parse_wal(wal_raw, self.segment_size, self.timelines)
         self.wal_index = {s.file_name: s for s in self.wal}
+
+        # The old-primary order journal is optional in the sample archive:
+        # the planning flows stay usable on datasets without reconciliation.
+        orders_path = root / "orders.json"
+        if orders_path.is_file():
+            orders_raw = self._read_json(orders_path)
+            self.orders = reconcile.parse_order_journal(orders_raw,
+                                                        self.timelines)
+            self.orders_available = True
+        else:
+            self.orders = []
+            self.orders_available = False
+
         self.loaded_at = time.time()
 
     def _read_json(self, path: Path) -> dict:
@@ -659,8 +676,11 @@ class PackageStore:
         for info in self.list():
             if now - info.created_at <= self.ttl:
                 continue
+            package_id = info.package_id
             for p in (self.dir / info.filename,
-                      self.dir / (info.filename + PACKAGE_META_SUFFIX)):
+                      self.dir / (info.filename + PACKAGE_META_SUFFIX),
+                      self.dir / f"reconcile-{package_id}.json",
+                      self.dir / f".reconcile-{package_id}.lock"):
                 try:
                     p.unlink()
                     removed += 1
